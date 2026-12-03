@@ -73,6 +73,7 @@ h1,h2,.display{font-family:var(--display); font-weight:400; margin:0; letter-spa
 .chip.in{border-color:var(--good)}
 .chip.in .st{color:var(--good); font-weight:700}
 .actions{display:flex; justify-content:flex-end; gap:12px; margin-top:clamp(18px,2.4vw,34px); flex-wrap:wrap; align-items:center}
+#autonext{font-family:var(--display); font-size:clamp(18px,1.8vw,30px)}
 .hint{font-size:14px; color:var(--muted); margin-right:auto; max-width:60ch}
 
 /* Scoreboard */
@@ -2575,8 +2576,19 @@ let localMode = false, loaded = false;
 let peer = null, conns = new Set(), hostConn = null, netStatus = "connecting", sendFailed = false, showQR = false, phoneSince = Date.now();
 const PEER_OPTS = (() => {
   const m = location.search.match(/[?&]peerhost=([a-z0-9.-]+):(\d+)/i);
-  return m ? {host:m[1], port:+m[2], path:"/", secure:false, debug:0} : {debug:0};
+  const config = {iceServers:[
+    {urls:["stun:stun.l.google.com:19302","stun:stun1.l.google.com:19302","stun:stun2.l.google.com:19302","stun:stun.cloudflare.com:3478"]},
+    {urls:["turn:eu-0.turn.peerjs.com:3478","turn:us-0.turn.peerjs.com:3478","turn:us-0.turn.peerjs.com:3478?transport=tcp","turn:eu-0.turn.peerjs.com:3478?transport=tcp"], username:"peerjs", credential:"peerjsp"}
+  ], sdpSemantics:"unified-plan"};
+  return m ? {host:m[1], port:+m[2], path:"/", secure:false, debug:0, config} : {debug:0, config};
 })();
+/* keep the screen awake so phones and the laptop don't drop out when the screen dims */
+let wakeLock = null;
+async function keepAwake(){
+  try { if (!wakeLock && navigator.wakeLock && !document.hidden){ wakeLock = await navigator.wakeLock.request("screen"); wakeLock.addEventListener("release", () => { wakeLock = null; }); } } catch(e){}
+}
+document.addEventListener("click", keepAwake, {passive:true});
+document.addEventListener("visibilitychange", () => { if (!document.hidden) keepAwake(); });
 let state = null;      // {round, phase, q, startedAt}
 let answers = [];      // [{round,q,team,choice}]
 let joined = {};       // {t0: at}
@@ -2938,7 +2950,9 @@ function dramaticReveal(){
   }, lead + wrong.length * step + 800));
 }
 const reveal = dramaticReveal;
-const next = () => state.q < QUESTIONS.length - 1
+const AUTO_NEXT = 10;
+let revealShownAt = 0, autoPaused = false;
+const next = () => (!state || phase() !== "reveal" || suspenseText) ? null : state.q < QUESTIONS.length - 1
   ? (state.q + 1 === BONUS_FROM
       ? withSuspense("Bonus round! Double points!", () => writeState({...state, phase:"question", q:state.q + 1, startedAt:Date.now()}))
       : writeState({...state, phase:"question", q:state.q + 1, startedAt:Date.now()}))
@@ -3057,7 +3071,8 @@ function hostView(){
     el("div",{class:"hostbar"},
       el("span",{class:"qcount"}, `Question ${state.q + 1} of ${QUESTIONS.length}`, state.q >= BONUS_FROM ? el("span",{class:"badge"},"Double points") : null),
       el("span",{style:"display:flex;align-items:center;gap:18px"},
-        rev ? null : el("span",{class:"timer",id:"timer"}, ""),
+        rev ? el("span",{id:"autonext"}, "") : el("span",{class:"timer",id:"timer"}, ""),
+        rev ? el("button",{class:"link",style:"font-weight:700;color:var(--ink)",onclick:()=>{ autoPaused = !autoPaused; render(); }}, autoPaused ? "Resume auto-play" : "Pause") : null,
         el("button",{class:"link",onclick:()=>{ showQR = true; render(); }},"Join code"),
         soundButton(),
         el("button",{class:"link",onclick:newGame, style:armNew ? "color:var(--bad);font-weight:700" : null}, armNew ? "Tap again to restart" : "New game"))),
@@ -3156,11 +3171,19 @@ function render(){
   app.replaceChildren(...nodes);
   placeStage();
   tick();
+  if (entering && phase() === "reveal"){ revealShownAt = Date.now(); autoPaused = false; }
   if (entering && prev && loaded) effects(m);
 }
 
 /* host timer: updates just the timer text */
 function tick(){
+  if (mode() === "host" && state && phase() === "reveal"){
+    const an = document.getElementById("autonext");
+    const left = Math.max(0, AUTO_NEXT - Math.floor((Date.now() - revealShownAt) / 1000));
+    const what = state.q < QUESTIONS.length - 1 ? "Next question" : "Final scores";
+    if (an) an.textContent = autoPaused ? "Auto-play paused" : (suspenseText ? "" : `${what} in ${left}…`);
+    if (!autoPaused && !suspenseText && revealShownAt && left === 0){ revealShownAt = 0; next(); }
+  }
   const t = document.getElementById("timer");
   if (t && state && phase() === "closing"){
     t.textContent = "Time’s up"; t.classList.add("low"); stage.classList.add("nervous");
@@ -3238,8 +3261,17 @@ function onPhoneMsg(c, d){
     saveHost(); broadcast(); render();
   }
 }
-let idTries = 0;
+let idTries = 0, hostBeat = null;
 function startHost(){
+  if (!hostBeat) hostBeat = setInterval(() => {
+    let dropped = false;
+    conns.forEach(c => {
+      if (Date.now() - (c.lastSeen || 0) > 20000){ conns.delete(c); dropped = true; try { c.close(); } catch(e){} }
+      else { try { if (c.open) c.send({t:"ping"}); } catch(e){} }
+    });
+    if (dropped){ broadcast(); render(); }
+    if (peer && !peer.destroyed && peer.disconnected){ try { peer.reconnect(); } catch(e){} }
+  }, 4000);
   try { const d = JSON.parse(store("hostGame") || "null"); if (d && d.state){ state = d.state; answers = Array.isArray(d.answers) ? d.answers.filter(validRec) : []; } } catch(e){}
   if (!state) state = {round:newRound(), phase:"lobby", q:0, startedAt:0};
   loaded = true; render();
@@ -3247,9 +3279,9 @@ function startHost(){
   const p = new Peer(hostId(), PEER_OPTS); peer = p;
   p.on("open", () => { idTries = 0; netStatus = "connected"; render(); });
   p.on("connection", c => {
-    c.team = null;
-    c.on("open", () => { conns.add(c); try { c.send(snapshot()); } catch(e){} render(); });
-    c.on("data", d => onPhoneMsg(c, d));
+    c.team = null; c.lastSeen = Date.now();
+    c.on("open", () => { c.lastSeen = Date.now(); conns.add(c); try { c.send(snapshot()); } catch(e){} render(); });
+    c.on("data", d => { c.lastSeen = Date.now(); onPhoneMsg(c, d); });
     const drop = () => { conns.delete(c); broadcast(); render(); };
     c.on("close", drop); c.on("error", drop);
   });
@@ -3277,32 +3309,49 @@ function validState(st){
   return st && typeof st === "object" && typeof st.round === "string" && ["lobby","question","closing","reveal","final"].includes(st.phase) &&
     Number.isInteger(st.q) && st.q >= 0 && st.q < QUESTIONS.length && typeof st.startedAt === "number";
 }
+let lastHostMsg = 0, peerMade = 0;
 function openConn(){
   const hid = hostFromHash();
   if (!peer || peer.destroyed || !peer.open || !hid) return;
   if (hostConn && (hostConn.open || hostConn._opening)) return;
   const c = peer.connect(hid, {reliable:true}); c._opening = true; hostConn = c;
-  c.on("open", () => { c._opening = false; netStatus = "connected"; sendJoin(); render(); });
+  c.on("open", () => { c._opening = false; lastHostMsg = Date.now(); netStatus = "connected"; sendJoin(); render(); });
   c.on("data", d => {
+    lastHostMsg = Date.now();
     if (!d || d.t !== "snap" || !validState(d.state)) return;
     state = d.state;
     answers = Array.isArray(d.answers) ? d.answers.filter(validRec) : [];
     joined = d.joined && typeof d.joined === "object" ? d.joined : {};
     loaded = true; sendFailed = false; render();
   });
-  const lost = () => { c._opening = false; if (hostConn === c) hostConn = null; netStatus = "lost"; render(); };
+  const lost = () => { c._opening = false; if (hostConn === c) hostConn = null; if (netStatus !== "lost"){ netStatus = "lost"; render(); } };
   c.on("close", lost); c.on("error", lost);
-  setTimeout(() => { if (c._opening){ c._opening = false; try { c.close(); } catch(e){} if (hostConn === c) hostConn = null; } }, 8000);
+  setTimeout(() => { if (c._opening){ c._opening = false; try { c.close(); } catch(e){} if (hostConn === c) hostConn = null; } }, 9000);
+}
+function makePhonePeer(){
+  try { if (peer && !peer.destroyed) peer.destroy(); } catch(e){}
+  hostConn = null; peerMade = Date.now();
+  const p = new Peer(PEER_OPTS); peer = p;
+  p.on("open", openConn);
+  p.on("disconnected", () => setTimeout(() => { try { if (p === peer && !p.destroyed && p.disconnected) p.reconnect(); } catch(e){} }, 1500));
+  p.on("error", e => { if (e && e.type !== "peer-unavailable" && netStatus !== "lost"){ netStatus = "lost"; render(); } });
+}
+function phoneWatchdog(){
+  // never got online, or the phone's connection service was lost for good: start over
+  if (!peer || peer.destroyed || (!peer.open && Date.now() - peerMade > 12000)){ makePhonePeer(); return; }
+  if (peer.disconnected){ try { peer.reconnect(); } catch(e){} }
+  // connected but silent (phone slept, switched networks): reconnect
+  if (hostConn && hostConn.open && Date.now() - lastHostMsg > 13000){ try { hostConn.close(); } catch(e){} hostConn = null; netStatus = "lost"; render(); }
+  if (hostConn && hostConn.open){ try { hostConn.send({t:"ping"}); } catch(e){} }
+  if (!hostConn || !hostConn.open) openConn();
 }
 function startPhone(){
   if (!hostFromHash()){ loaded = true; render(); return; }
   if (typeof Peer === "undefined"){ netStatus = "lost"; render(); return; }
-  peer = new Peer(PEER_OPTS);
-  peer.on("open", openConn);
-  peer.on("disconnected", () => setTimeout(() => { try { if (!peer.destroyed) peer.reconnect(); } catch(e){} }, 2000));
-  peer.on("error", e => { if (e && e.type !== "peer-unavailable"){ netStatus = "lost"; render(); } });
-  setInterval(() => { if (!hostConn || !hostConn.open) openConn(); if (!loaded) render(); }, 3000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden && (!hostConn || !hostConn.open)) openConn(); });
+  makePhonePeer();
+  setInterval(() => { phoneWatchdog(); if (!loaded) render(); }, 3000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) phoneWatchdog(); });
+  addEventListener("online", phoneWatchdog);
 }
 let started = "";
 function connect(){

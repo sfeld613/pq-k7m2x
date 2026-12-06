@@ -2664,11 +2664,17 @@ function confetti(n){
     if (alive && now - t0 < 7000) requestAnimationFrame(frame); else x.clearRect(0,0,W,H);
   })(t0);
 }
+let suspenseUntil = 0, suspenseAction = null;
 function withSuspense(text, action){
   if (suspenseText) return;
   const d = reduced() ? .6 : 2.2;
-  suspenseText = text; render(); sfx.drumroll(d);
-  setTimeout(() => { suspenseText = null; action(); }, d * 1000);
+  suspenseText = text; suspenseUntil = Date.now() + d * 1000; suspenseAction = action; render(); sfx.drumroll(d);
+  setTimeout(finishSuspense, d * 1000);
+}
+function finishSuspense(){
+  if (!suspenseText || Date.now() < suspenseUntil - 50) return;
+  const a = suspenseAction; suspenseText = null; suspenseAction = null; suspenseUntil = 0;
+  if (a) a();
 }
 function effects(m){
   if (!state) return;
@@ -2935,17 +2941,18 @@ function dramaticReveal(){
   elimTimers.forEach(clearTimeout); elimTimers = [];
   const q = state.q, Q = QUESTIONS[q];
   const wrong = Q.o.map((_,i) => i).filter(i => !Q.c.includes(i)).sort((a,b) => ((a*7+q*3)%5) - ((b*7+q*3)%5));
-  elim = {key, out:[], last:-1};
+  elim = {key, out:[], last:-1, wrong, start:Date.now(), step: reduced() ? 500 : 1100, lead:700};
   if (phase() !== "closing") writeState({...state, phase:"closing"}); else render();
-  const step = reduced() ? 500 : 1100, lead = 700;
-  wrong.forEach((i,k) => elimTimers.push(setTimeout(() => {
-    if (elim.key !== key) return;
-    elim.out.push(i); elim.last = i; sfx.thud(); render();
-  }, lead + k * step)));
-  elimTimers.push(setTimeout(() => {
-    if (elim.key !== key || phase() !== "closing") return;
-    writeState({...state, phase:"reveal"});
-  }, lead + wrong.length * step + 800));
+  elimStep();
+}
+function elimStep(){
+  if (!state || phase() !== "closing" || elim.key !== elimKey() || !elim.wrong) return;
+  const t = Date.now() - elim.start;
+  const due = Math.min(elim.wrong.length, Math.max(0, Math.floor((t - elim.lead) / elim.step) + 1));
+  let changed = false;
+  while (elim.out.length < due){ const i = elim.wrong[elim.out.length]; elim.out.push(i); elim.last = i; changed = true; }
+  if (changed){ sfx.thud(); render(); }
+  if (t >= elim.lead + elim.wrong.length * elim.step + 800) writeState({...state, phase:"reveal"});
 }
 const reveal = dramaticReveal;
 const AUTO_NEXT = 10;
@@ -3175,6 +3182,8 @@ function render(){
 
 /* host timer: updates just the timer text */
 function tick(){
+  if (suspenseText && suspenseUntil && Date.now() >= suspenseUntil) finishSuspense();
+  if (mode() === "host") elimStep();
   if (mode() === "host" && state && phase() === "reveal"){
     const an = document.getElementById("autonext");
     const left = Math.max(0, AUTO_NEXT - Math.floor((Date.now() - revealShownAt) / 1000));
@@ -3238,8 +3247,10 @@ function relayCount(){
 }
 function relayPublish(topic, obj, opts){
   const body = JSON.stringify(obj); let sent = false;
-  relays.forEach(c => { if (c.connected){ try { c.publish(topic, body, opts || {qos:1}); sent = true; } catch(e){} } });
-  return sent;
+  relays.forEach(c => {
+    if (c.connected || (opts && opts.qos)){ try { c.publish(topic, body, opts || {qos:1}); if (c.connected || c.reconnecting) sent = true; } catch(e){} }
+  });
+  return sent || relays.length > 0;
 }
 function openRelays(subTopic, onMsg, onUp){
   if (typeof mqtt === "undefined"){ netStatus = "lost"; render(); return; }
@@ -3258,7 +3269,12 @@ function openRelays(subTopic, onMsg, onUp){
     return c;
   }).filter(Boolean);
   // come back quickly when a phone wakes up or gets signal back
-  const nudge = () => relays.forEach(c => { if (!c.connected && !c.reconnecting){ try { c.reconnect(); } catch(e){} } });
+  const nudge = () => relays.forEach(c => {
+    try {
+      if (!c.connected && !c.reconnecting) c.reconnect();
+      else if (mode() === "play" && c.connected && Date.now() - lastHostMsg > 9000){ c.end(true, {}, () => { try { c.reconnect(); } catch(e){} }); }
+    } catch(e){}
+  });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) nudge(); });
   addEventListener("online", nudge);
 }
@@ -3273,7 +3289,7 @@ function saveHost(){ if (mode() === "host") store("hostGame", JSON.stringify({st
 const phones = new Map();   // phone id -> {team, lastSeen}
 function liveJoined(){
   const j = {}, now = Date.now();
-  phones.forEach(p => { if (p.team != null && now - p.lastSeen < 16000) j["t" + p.team] = 1; });
+  phones.forEach(p => { if (p.team != null && now - p.lastSeen < 60000) j["t" + p.team] = 1; });
   return j;
 }
 let seq = 0;
@@ -3317,11 +3333,17 @@ function startHost(){
   if (!state) state = {round:newRound(), phase:"lobby", q:0, startedAt:0};
   loaded = true; gameCode = hostId(); render();
   openRelays(topicIn(), onHostMsg, () => broadcast());
-  setInterval(() => {
+  let beats = 0;
+  const beat = () => {
+    tick();
+    if (++beats % 4) return;
     const before = JSON.stringify(joined);
     broadcast();   // heartbeat: phones know the big screen is still there
     if (JSON.stringify(joined) !== before) render();
-  }, 4000);
+  };
+  let w = null;
+  try { w = new Worker(URL.createObjectURL(new Blob(["setInterval(function(){postMessage(0)},1000)"], {type:"text/javascript"}))); w.onmessage = beat; } catch(e){ w = null; }
+  if (!w) setInterval(beat, 1000);
 }
 
 /* phone */
@@ -3332,7 +3354,7 @@ function validState(st){
     Number.isInteger(st.q) && st.q >= 0 && st.q < QUESTIONS.length && typeof st.startedAt === "number";
 }
 function phoneNet(){
-  const ok = relayUp > 0 && Date.now() - lastHostMsg < 15000;
+  const ok = relayUp > 0 && Date.now() - lastHostMsg < 25000;
   const ns = ok ? "connected" : (loaded ? "lost" : "connecting");
   if (ns !== netStatus){ netStatus = ns; render(); }
 }
@@ -3352,6 +3374,7 @@ function startPhone(){
   if (!hid){ loaded = true; render(); return; }
   gameCode = hid;
   openRelays(topicState(), onPhoneMsg, () => sendJoin());
+  document.addEventListener("visibilitychange", () => { if (!document.hidden){ sendJoin(); keepAwake(); } });
   setInterval(() => {
     relayPublish(topicIn(), {t:"ping", id:phoneId, team:myTeam()}, {qos:0});
     phoneNet(); if (!loaded) render();

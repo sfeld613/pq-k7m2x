@@ -2582,6 +2582,72 @@ const PEER_OPTS = (() => {
   ], sdpSemantics:"unified-plan"};
   return m ? {host:m[1], port:+m[2], path:"/", secure:false, debug:0, config} : {debug:0, config};
 })();
+/* ---------- backup relay: works when phones and the laptop are on different networks ----------
+   A direct phone-to-laptop link often can't be made between Wi-Fi and phone data (carriers hide
+   phones behind shared addresses). So every message also goes through public MQTT relays over
+   secure WebSockets, which work on any network. Several relays at once, so one being down is fine. */
+const RELAYS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+const relay = {socks:[], topic:"", onMsg:null};
+function mqttStr(s){ const b = new TextEncoder().encode(s); return [b.length >> 8, b.length & 255, ...b]; }
+function mqttPacket(head, body){
+  const len = []; let n = body.length;
+  do { let d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; len.push(d); } while (n > 0);
+  return new Uint8Array([head, ...len, ...body]);
+}
+function relayOpen(i, url){
+  let ws, buf = new Uint8Array(0), ping = null, tries = 0;
+  const slot = {up:false, send:null};
+  relay.socks[i] = slot;
+  const start = () => {
+    try { ws = new WebSocket(url, "mqtt"); } catch(e){ return retry(); }
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      const id = "pq" + Math.random().toString(36).slice(2, 12);
+      ws.send(mqttPacket(0x10, [...mqttStr("MQTT"), 4, 2, 0, 30, ...mqttStr(id)]));
+    };
+    ws.onmessage = ev => {
+      const add = new Uint8Array(ev.data), b = new Uint8Array(buf.length + add.length);
+      b.set(buf); b.set(add, buf.length); buf = b;
+      for (;;){
+        let mul = 1, len = 0, p = 1, d;
+        do { if (p >= buf.length) return; d = buf[p++]; len += (d & 127) * mul; mul *= 128; } while (d & 128);
+        if (buf.length < p + len) return;
+        const type = buf[0] >> 4, qos = (buf[0] >> 1) & 3, body = buf.subarray(p, p + len);
+        buf = buf.slice(p + len);
+        if (type === 2){ // CONNACK
+          if (body[1] !== 0){ try { ws.close(); } catch(e){} return; }
+          ws.send(mqttPacket(0x82, [0, 1, ...mqttStr(relay.topic + "/" + (mode() === "host" ? "p" : "h")), 0]));
+          slot.up = true; tries = 0;
+          clearInterval(ping); ping = setInterval(() => { try { ws.send(new Uint8Array([0xC0, 0])); } catch(e){} }, 20000);
+          relayChanged();
+        } else if (type === 3){ // PUBLISH
+          const tl = (body[0] << 8) | body[1], off = 2 + tl + (qos ? 2 : 0);
+          try { const m = JSON.parse(new TextDecoder().decode(body.subarray(off))); if (relay.onMsg) relay.onMsg(m); } catch(e){}
+        }
+      }
+    };
+    ws.onclose = ws.onerror = () => {
+      clearInterval(ping); ws.onclose = ws.onerror = ws.onmessage = null;
+      const was = slot.up; slot.up = false; buf = new Uint8Array(0);
+      if (was) relayChanged();
+      retry();
+    };
+  };
+  const retry = () => setTimeout(start, Math.min(30000, 1500 * Math.pow(2, tries++)));
+  slot.send = (sub, m) => {
+    if (!slot.up) return false;
+    try { ws.send(mqttPacket(0x30, [...mqttStr(relay.topic + "/" + sub), ...new TextEncoder().encode(JSON.stringify(m))])); return true; } catch(e){ return false; }
+  };
+  start();
+}
+function relayStart(room, onMsg){
+  if (relay.topic || typeof WebSocket === "undefined") return;
+  relay.topic = "pq-k7m2x/" + room; relay.onMsg = onMsg;
+  RELAYS.forEach((u, i) => relayOpen(i, u));
+}
+function relayUp(){ return relay.socks.some(s => s.up); }
+function relaySend(sub, m){ let ok = false; relay.socks.forEach(s => { if (s.send(sub, m)) ok = true; }); return ok; }
+function relayChanged(){ if (mode() === "host"){ if (relayUp()) broadcast(); } else if (relayUp()) relayHello(); render(); }
 /* keep the screen awake so phones and the laptop don't drop out when the screen dims */
 let wakeLock = null;
 async function keepAwake(){
@@ -2597,6 +2663,9 @@ let phoneCantWrite = false;
 let lastKey = "", suspenseText = null, prevLocked = new Set(), prevLockedQ = "", lastLeft = null;
 let muted = store("muted") === "1";
 const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+function netOk(){
+  return mode() === "host" ? (netStatus === "connected" || relayUp()) : !!((hostConn && hostConn.open) || Date.now() - lastRelayMsg < 13000);
+}
 function myTeam(){ const t = parseInt(store("team"), 10); return Number.isInteger(t) && TEAMS[t] ? t : null; }
 
 /* ---------- jokes ---------- */
@@ -2921,8 +2990,10 @@ async function setAnswer(team, choice){
   if (choice != null) answers.push(rec);
   render();
   if (mode() === "host"){ saveHost(); broadcast(); return true; }
-  if (hostConn && hostConn.open){ try { hostConn.send({t:"answer", rec}); return true; } catch(e){ return false; } }
-  return false;
+  let ok = false;
+  if (hostConn && hostConn.open){ try { hostConn.send({t:"answer", rec}); ok = true; } catch(e){} }
+  if (relaySend("p", {t:"answer", rec, id:phoneId()})) ok = true;
+  return ok;
 }
 
 /* ---------- host actions ---------- */
@@ -3094,8 +3165,8 @@ function phoneView(){
       el("p",{class:"big"},"Scan to join"),
       el("p",{class:"muted"},"Point your phone camera at the QR code on the big screen, then tap the link that pops up."));
   }
-  if (loaded && netStatus !== "connected") top.push(el("div",{class:"notice"},"Reconnecting to the big screen… If this doesn’t clear up, tell the host your answer and they’ll enter it for you."));
-  else if (!loaded && Date.now() - phoneSince > 15000) top.push(el("div",{class:"notice"},"Can’t reach the big screen yet. Make sure you’re on the party Wi-Fi and the game is open on the laptop, then reload this page."));
+  if (loaded && !netOk()) top.push(el("div",{class:"notice"},"Reconnecting to the big screen… If this doesn’t clear up, tell the host your answer and they’ll enter it for you."));
+  else if (!loaded && Date.now() - phoneSince > 15000) top.push(el("div",{class:"notice"},"Can’t reach the big screen yet. Make sure the game is open on the laptop and your phone has internet (Wi-Fi or phone data are both fine), then reload this page."));
   else if (sendFailed) top.push(el("div",{class:"notice"},"Your answer didn’t go through. Tell the host your answer and they’ll enter it on the big screen."));
 
   if (team == null){
@@ -3216,7 +3287,7 @@ function qrBox(){
 }
 function joinPanel(){
   const fileWarn = location.protocol === "file:";
-  const n = new Set([...conns].filter(c => c.open && c.team != null).map(c => c.team)).size;
+  const n = Object.keys(liveJoined()).length;
   return el("div",{class:"join"},
     qrBox(),
     el("div",null,
@@ -3224,8 +3295,8 @@ function joinPanel(){
       el("p",{class:"muted",style:"margin:0"},"One phone per family. Open your phone camera, point it at the code, tap the link, and pick your family."),
       el("p",{class:"url"}, joinURL()),
       fileWarn ? el("p",{class:"net bad"},"Phones can’t open a file that’s on this laptop. Open the game from its website link instead.") :
-      el("p",{class:"net " + (netStatus === "connected" ? "ok" : "bad")},
-        netStatus === "connected" ? `Ready for phones · ${n} of ${TEAMS.length} families connected` :
+      el("p",{class:"net " + (netOk() ? "ok" : "bad")},
+        netOk() ? `Ready for phones · ${n} of ${TEAMS.length} families connected` :
         netStatus === "connecting" ? "Getting ready for phones…" : "Phone connection lost. Reconnecting… (check this laptop’s internet)")));
 }
 
@@ -3236,13 +3307,37 @@ function hostId(){
   return id;
 }
 function saveHost(){ if (mode() === "host") store("hostGame", JSON.stringify({state, answers})); }
-function liveJoined(){ const j = {}; conns.forEach(c => { if (c.open && c.team != null) j["t" + c.team] = Date.now(); }); return j; }
-function snapshot(){ return {t:"snap", state, answers, joined}; }
+const relayPhones = new Map(); // phones reaching the laptop through the backup relay: id -> {team, lastSeen}
+function liveJoined(){
+  const j = {};
+  conns.forEach(c => { if (c.open && c.team != null) j["t" + c.team] = Date.now(); });
+  relayPhones.forEach(c => { if (c.team != null && Date.now() - c.lastSeen < 20000) j["t" + c.team] = Date.now(); });
+  return j;
+}
+let snapSeq = 0;
+function snapshot(){ snapSeq = Math.max(snapSeq + 1, Date.now()); return {t:"snap", seq:snapSeq, state, answers, joined}; }
 function broadcast(){
   if (mode() !== "host") return;
   joined = liveJoined();
   const m = snapshot();
   conns.forEach(c => { try { if (c.open) c.send(m); } catch(e){} });
+  relaySend("h", m);
+}
+function onRelayPhoneMsg(d){
+  if (!d || typeof d !== "object" || typeof d.id !== "string" || !/^[a-z0-9]{4,24}$/.test(d.id)) return;
+  let c = relayPhones.get(d.id);
+  const isNew = !c;
+  if (isNew){
+    if (relayPhones.size >= 60) return;
+    c = {team:null, open:true, lastSeen:0, send: m => relaySend("h", m)};
+    relayPhones.set(d.id, c);
+  }
+  const wasLive = Date.now() - c.lastSeen < 20000;
+  c.lastSeen = Date.now();
+  if (d.t === "ping"){
+    const team = Number.isInteger(d.team) && d.team >= 0 && d.team < TEAMS.length ? d.team : null;
+    if (isNew || !wasLive || team !== c.team){ c.team = team; broadcast(); render(); }
+  } else onPhoneMsg(c, d);
 }
 function validRec(r){
   return r && typeof r.round === "string" && r.round.length < 40 && Number.isInteger(r.q) && r.q >= 0 && r.q < QUESTIONS.length &&
@@ -3269,12 +3364,15 @@ function startHost(){
       if (Date.now() - (c.lastSeen || 0) > 20000){ conns.delete(c); dropped = true; try { c.close(); } catch(e){} }
       else { try { if (c.open) c.send({t:"ping"}); } catch(e){} }
     });
+    relayPhones.forEach((c, id) => { if (Date.now() - c.lastSeen > 20000){ relayPhones.delete(id); if (c.team != null) dropped = true; } });
     if (dropped){ broadcast(); render(); }
+    else if (relayUp()){ joined = liveJoined(); relaySend("h", snapshot()); }
     if (peer && !peer.destroyed && peer.disconnected){ try { peer.reconnect(); } catch(e){} }
   }, 4000);
   try { const d = JSON.parse(store("hostGame") || "null"); if (d && d.state){ state = d.state; answers = Array.isArray(d.answers) ? d.answers.filter(validRec) : []; } } catch(e){}
   if (!state) state = {round:newRound(), phase:"lobby", q:0, startedAt:0};
   loaded = true; render();
+  relayStart(hostId(), onRelayPhoneMsg);
   if (typeof Peer === "undefined"){ netStatus = "lost"; render(); return; }
   const p = new Peer(hostId(), PEER_OPTS); peer = p;
   p.on("open", () => { idTries = 0; netStatus = "connected"; render(); });
@@ -3304,27 +3402,36 @@ function startHostPeerOnly(){
 }
 
 /* phone */
-function sendJoin(){ if (hostConn && hostConn.open){ try { hostConn.send({t:"join", team:myTeam()}); } catch(e){} } }
+function phoneId(){
+  let id = store("phoneId");
+  if (!id || !/^[a-z0-9]{4,24}$/.test(id)){ id = Math.random().toString(36).slice(2, 12) || "phone1"; store("phoneId", id); }
+  return id;
+}
+function relayHello(){ relaySend("p", {t:"ping", id:phoneId(), team:myTeam()}); }
+function sendJoin(){ if (hostConn && hostConn.open){ try { hostConn.send({t:"join", team:myTeam()}); } catch(e){} } relaySend("p", {t:"join", id:phoneId(), team:myTeam()}); }
 function validState(st){
   return st && typeof st === "object" && typeof st.round === "string" && ["lobby","question","closing","reveal","final"].includes(st.phase) &&
     Number.isInteger(st.q) && st.q >= 0 && st.q < QUESTIONS.length && typeof st.startedAt === "number";
 }
-let lastHostMsg = 0, peerMade = 0;
+let lastHostMsg = 0, lastRelayMsg = 0, lastSeq = 0, peerMade = 0;
+function applySnap(d){
+  if (!d || d.t !== "snap" || !validState(d.state)) return false;
+  if (typeof d.seq === "number"){ if (d.seq <= lastSeq) return true; lastSeq = d.seq; }
+  state = d.state;
+  answers = Array.isArray(d.answers) ? d.answers.filter(validRec) : [];
+  joined = d.joined && typeof d.joined === "object" ? d.joined : {};
+  loaded = true; sendFailed = false; render();
+  return true;
+}
+function onRelayHostMsg(d){ if (d && d.t === "snap" && validState(d.state)){ const was = netOk(); lastRelayMsg = Date.now(); if (!applySnap(d) || !was) render(); } }
 function openConn(){
   const hid = hostFromHash();
   if (!peer || peer.destroyed || !peer.open || !hid) return;
   if (hostConn && (hostConn.open || hostConn._opening)) return;
   const c = peer.connect(hid, {reliable:true}); c._opening = true; hostConn = c;
   c.on("open", () => { c._opening = false; lastHostMsg = Date.now(); netStatus = "connected"; sendJoin(); render(); });
-  c.on("data", d => {
-    lastHostMsg = Date.now();
-    if (!d || d.t !== "snap" || !validState(d.state)) return;
-    state = d.state;
-    answers = Array.isArray(d.answers) ? d.answers.filter(validRec) : [];
-    joined = d.joined && typeof d.joined === "object" ? d.joined : {};
-    loaded = true; sendFailed = false; render();
-  });
-  const lost = () => { c._opening = false; if (hostConn === c) hostConn = null; if (netStatus !== "lost"){ netStatus = "lost"; render(); } };
+  c.on("data", d => { lastHostMsg = Date.now(); applySnap(d); });
+  const lost = () => { c._opening = false; if (hostConn === c) hostConn = null; if (netStatus !== "lost"){ netStatus = "lost"; render(); } else render(); };
   c.on("close", lost); c.on("error", lost);
   setTimeout(() => { if (c._opening){ c._opening = false; try { c.close(); } catch(e){} if (hostConn === c) hostConn = null; } }, 9000);
 }
@@ -3336,7 +3443,11 @@ function makePhonePeer(){
   p.on("disconnected", () => setTimeout(() => { try { if (p === peer && !p.destroyed && p.disconnected) p.reconnect(); } catch(e){} }, 1500));
   p.on("error", e => { if (e && e.type !== "peer-unavailable" && netStatus !== "lost"){ netStatus = "lost"; render(); } });
 }
+let lastNetOk = false;
 function phoneWatchdog(){
+  relayHello();
+  const ok = netOk(); if (ok !== lastNetOk){ lastNetOk = ok; render(); }
+  if (typeof Peer === "undefined") return;
   // never got online, or the phone's connection service was lost for good: start over
   if (!peer || peer.destroyed || (!peer.open && Date.now() - peerMade > 12000)){ makePhonePeer(); return; }
   if (peer.disconnected){ try { peer.reconnect(); } catch(e){} }
@@ -3347,9 +3458,10 @@ function phoneWatchdog(){
 }
 function startPhone(){
   if (!hostFromHash()){ loaded = true; render(); return; }
+  relayStart(hostFromHash(), onRelayHostMsg);
+  setInterval(() => { phoneWatchdog(); if (!loaded) render(); }, 3000);
   if (typeof Peer === "undefined"){ netStatus = "lost"; render(); return; }
   makePhonePeer();
-  setInterval(() => { phoneWatchdog(); if (!loaded) render(); }, 3000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) phoneWatchdog(); });
   addEventListener("online", phoneWatchdog);
 }
